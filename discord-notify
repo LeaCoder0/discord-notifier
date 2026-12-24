@@ -1,0 +1,520 @@
+#!/usr/bin/env bash
+#
+# discord-notify — Push messages, files, and images to a Discord webhook.
+#
+# Environment variables (or config file):
+#   DISCORD_WEBHOOK_URL  — Webhook URL from a channel's Integrations settings
+#   DISCORD_USERNAME     — (optional) Override the webhook's display name
+#   DISCORD_AVATAR_URL   — (optional) Override the webhook's avatar image
+#
+# Config file fallback: ~/.discord-notifier.conf
+#   DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/123/abc
+#   DISCORD_USERNAME=Build Bot
+#   DISCORD_AVATAR_URL=https://example.com/avatar.png
+#
+
+set -euo pipefail
+trap '' PIPE  # ignore SIGPIPE (safe for pipe-based usage)
+
+readonly VERSION="1.0.0"
+readonly MAX_MSG_LENGTH=2000          # Discord content hard limit
+readonly SCRIPT_NAME="${0##*/}"
+readonly CONFIG_FILE="${DISCORD_NOTIFIER_CONF:-$HOME/.discord-notifier.conf}"
+
+# ── Defaults ────────────────────────────────────────────────────────
+USERNAME=""
+AVATAR_URL=""
+TTS=false
+DRY_RUN=false
+VERBOSE=false
+RETRIES=2
+RETRY_DELAY=3
+SEND_FILE=""
+SEND_IMAGE=""
+MESSAGE=""
+TIMEOUT=30
+HEAD_LINES=0
+TAIL_LINES=0
+CAPTION=""
+WRAP_CODE=false
+# Embed support
+EMBED_TITLE=""
+EMBED_COLOR=""
+
+# ── Colors (disabled when stdout is not a terminal) ─────────────────
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    CYAN='\033[0;36m'
+    RESET='\033[0m'
+else
+    RED="" GREEN="" YELLOW="" CYAN="" RESET=""
+fi
+
+# ── Helpers ─────────────────────────────────────────────────────────
+die()  { printf "${RED}error:${RESET} %s\n" "$*" >&2; exit 1; }
+warn() { printf "${YELLOW}warn:${RESET} %s\n"  "$*" >&2; }
+info() { printf "${GREEN}info:${RESET} %s\n"   "$*" >&2; }
+debug(){
+    if [[ "$VERBOSE" == true ]]; then
+        printf "${CYAN}debug:${RESET} %s\n" "$*" >&2
+    fi
+}
+
+usage() {
+    cat <<EOF
+${SCRIPT_NAME} v${VERSION} — send messages to a Discord webhook
+
+USAGE
+  ${SCRIPT_NAME} [OPTIONS] [MESSAGE...]
+  echo "hello" | ${SCRIPT_NAME} [OPTIONS]
+  some_command  | ${SCRIPT_NAME} [OPTIONS]
+
+OPTIONS
+  -w, --webhook URL        Webhook URL  (overrides env/config)
+  -u, --username NAME      Override webhook display name
+      --avatar URL         Override webhook avatar image URL
+      --tts                Send as a text-to-speech message
+      --code [LANG]        Wrap message body in a code block (optional language)
+      --title TEXT         Send as an embed with this title
+      --color HEX          Embed color, e.g. ff0000 or #ff0000 (implies embed)
+      --head N             Send only the first N lines of the message
+      --tail N             Send only the last N lines of the message
+  -f, --file  FILE         Attach a file
+  -i, --image FILE         Attach an image (renders inline in Discord)
+      --caption TEXT       Message text accompanying the file/image
+  -r, --retries N          Number of retries on failure   (default: ${RETRIES})
+      --retry-delay SECS   Seconds between retries         (default: ${RETRY_DELAY})
+      --timeout SECS       Curl timeout in seconds         (default: ${TIMEOUT})
+      --dry-run            Print the curl command without executing
+  -v, --verbose            Show full API response
+  -V, --version            Print version and exit
+  -h, --help               Show this help
+
+ENVIRONMENT
+  DISCORD_WEBHOOK_URL      Webhook URL from channel Integrations settings
+  DISCORD_USERNAME         Default display-name override
+  DISCORD_AVATAR_URL       Default avatar image URL override
+  DISCORD_NOTIFIER_CONF    Path to config file (default: ~/.discord-notifier.conf)
+
+EXAMPLES
+  # simple message
+  ${SCRIPT_NAME} "Deployment finished successfully"
+
+  # pipe command output, wrapped in a code block
+  df -h | ${SCRIPT_NAME} --code
+
+  # pipe with syntax highlight
+  cat app.json | ${SCRIPT_NAME} --code json
+
+  # attach a file
+  ${SCRIPT_NAME} -f /var/log/app.log --caption "Today's log"
+
+  # attach an image (renders inline)
+  ${SCRIPT_NAME} -i screenshot.png --caption "Build result"
+
+  # rich embed with title + color
+  ${SCRIPT_NAME} --title "Disk Alert" --color ff0000 "Disk usage at 90%"
+
+  # custom display name
+  ${SCRIPT_NAME} -u "CI Bot" "Build #42 passed"
+
+  # send only last 5 lines
+  journalctl -u nginx | ${SCRIPT_NAME} --tail 5
+
+  # multi-word message (all positional args are joined)
+  ${SCRIPT_NAME} Hello from the server
+EOF
+    exit 0
+}
+
+# ── Load config file (if env vars are not set) ──────────────────────
+load_config() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        debug "loading config from $CONFIG_FILE"
+        while IFS='=' read -r key value || [[ -n "$key" ]]; do
+            key="${key// /}"
+            # value keeps internal content but trims leading/trailing spaces
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            if [[ "$key" =~ ^#.*$ || -z "$key" ]]; then
+                continue
+            fi
+            case "$key" in
+                DISCORD_WEBHOOK_URL)
+                    [[ -z "${DISCORD_WEBHOOK_URL:-}" ]] && export DISCORD_WEBHOOK_URL="$value" ;;
+                DISCORD_USERNAME)
+                    [[ -z "${DISCORD_USERNAME:-}" ]] && export DISCORD_USERNAME="$value" ;;
+                DISCORD_AVATAR_URL)
+                    [[ -z "${DISCORD_AVATAR_URL:-}" ]] && export DISCORD_AVATAR_URL="$value" ;;
+            esac
+        done < "$CONFIG_FILE"
+    fi
+}
+
+# ── Validate required config ────────────────────────────────────────
+validate() {
+    if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
+        die "DISCORD_WEBHOOK_URL is not set. Export it, pass -w, or add it to $CONFIG_FILE"
+    fi
+    # Inherit env defaults for username/avatar if flags not given
+    [[ -z "$USERNAME"   && -n "${DISCORD_USERNAME:-}"   ]] && USERNAME="$DISCORD_USERNAME"
+    [[ -z "$AVATAR_URL" && -n "${DISCORD_AVATAR_URL:-}" ]] && AVATAR_URL="$DISCORD_AVATAR_URL"
+    return 0
+}
+
+# ── JSON string escaper (pure bash, no jq dependency) ───────────────
+json_escape() {
+    local s="$1" out="" c i
+    for (( i=0; i<${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            '"')  out+='\"' ;;
+            '\')  out+='\\' ;;
+            $'\n') out+='\n' ;;
+            $'\r') out+='\r' ;;
+            $'\t') out+='\t' ;;
+            *)    out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# ── Retry wrapper ───────────────────────────────────────────────────
+# Usage: retry <description> <curl_args...>
+# Echoes the HTTP body; returns non-zero on hard failure.
+retry() {
+    local desc="$1"; shift
+    local attempt=0
+
+    while (( attempt <= RETRIES )); do
+        if (( attempt > 0 )); then
+            warn "retry ${attempt}/${RETRIES} for ${desc} in ${RETRY_DELAY}s..."
+            sleep "$RETRY_DELAY"
+        fi
+
+        local response http_code body
+        response=$(curl --silent --show-error --write-out "\n%{http_code}" "$@" 2>&1) || {
+            warn "curl failed (attempt $((attempt+1))): ${response}"
+            (( attempt++ )) || true
+            continue
+        }
+
+        http_code="${response##*$'\n'}"
+        body="${response%$'\n'*}"
+
+        debug "HTTP ${http_code}: ${body}"
+
+        if [[ "$http_code" =~ ^2 ]]; then
+            echo "$body"
+            return 0
+        fi
+
+        # Discord rate limit (429) — respect retry_after when present
+        if [[ "$http_code" == "429" ]]; then
+            local wait="$RETRY_DELAY"
+            if [[ "$body" == *'"retry_after"'* ]]; then
+                wait="${body#*\"retry_after\":}"
+                wait="${wait%%[,}]*}"
+                # round up fractional seconds
+                wait="${wait%.*}"
+                (( wait < 1 )) && wait=1
+            fi
+            warn "rate limited (429) on ${desc}, waiting ${wait}s..."
+            sleep "$wait"
+            (( attempt++ )) || true
+            continue
+        fi
+
+        # Don't retry on other 4xx client errors — they will never succeed
+        if [[ "$http_code" =~ ^4 ]]; then
+            echo "$body"
+            return 1
+        fi
+
+        warn "HTTP ${http_code} on ${desc} (attempt $((attempt+1)))"
+        (( attempt++ )) || true
+    done
+
+    die "all ${RETRIES} retries exhausted for ${desc}"
+}
+
+# ── Build the common webhook fields into a JSON fragment ────────────
+# Echoes: comma-prefixed fragments for username/avatar/tts (may be empty)
+_meta_json() {
+    local frag=""
+    [[ -n "$USERNAME"   ]] && frag+=",\"username\":\"$(json_escape "$USERNAME")\""
+    [[ -n "$AVATAR_URL" ]] && frag+=",\"avatar_url\":\"$(json_escape "$AVATAR_URL")\""
+    [[ "$TTS" == true   ]] && frag+=",\"tts\":true"
+    printf '%s' "$frag"
+}
+
+# Build an embed object JSON (used when --title or --color given)
+# $1 = description text
+_embed_json() {
+    local desc="$1" embed="{"
+    [[ -n "$EMBED_TITLE" ]] && embed+="\"title\":\"$(json_escape "$EMBED_TITLE")\","
+    if [[ -n "$EMBED_COLOR" ]]; then
+        local hex="${EMBED_COLOR#\#}"
+        local dec=$(( 16#${hex} ))
+        embed+="\"color\":${dec},"
+    fi
+    embed+="\"description\":\"$(json_escape "$desc")\"}"
+    printf '%s' "$embed"
+}
+
+# ── Send a single text chunk (internal, no length check) ────────────
+_send_chunk() {
+    local text="$1" success_msg="$2"
+    local payload
+
+    if [[ -n "$EMBED_TITLE" || -n "$EMBED_COLOR" ]]; then
+        payload="{\"embeds\":[$(_embed_json "$text")]$(_meta_json)}"
+    else
+        if [[ "$WRAP_CODE" == true ]]; then
+            text="\`\`\`${CODE_LANG}
+${text}
+\`\`\`"
+        fi
+        payload="{\"content\":\"$(json_escape "$text")\"$(_meta_json)}"
+    fi
+
+    local -a curl_args=(
+        --request POST
+        --max-time "$TIMEOUT"
+        --header "Content-Type: application/json"
+        --data "$payload"
+    )
+
+    if [[ "$DRY_RUN" == true ]]; then
+        info "[dry-run] curl POST ${DISCORD_WEBHOOK_URL}"
+        info "[dry-run] payload: ${payload}"
+        return 0
+    fi
+
+    local body
+    body=$(retry "sendMessage" "${curl_args[@]}" "${DISCORD_WEBHOOK_URL}?wait=true")
+    handle_response "$body" "$success_msg"
+}
+
+# ── Split text into <=2000 char chunks on newline boundaries ────────
+send_message() {
+    local text="$1"
+    if [[ -z "$text" ]]; then
+        die "no message to send (provide text as argument or via stdin)"
+    fi
+
+    # When wrapping in a code block, reserve room for the fences
+    local limit=$MAX_MSG_LENGTH
+    if [[ "$WRAP_CODE" == true ]]; then
+        limit=$(( MAX_MSG_LENGTH - 8 - ${#CODE_LANG} ))
+    fi
+
+    if (( ${#text} <= limit )); then
+        _send_chunk "$text" "message sent"
+        return
+    fi
+
+    info "message is ${#text} chars, splitting into chunks of ${limit}..."
+    local chunk="" chunk_num=1 line
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        local potential="${chunk:+${chunk}$'\n'}${line}"
+
+        if (( ${#potential} > limit )); then
+            if [[ -n "$chunk" ]]; then
+                _send_chunk "$chunk" "message sent (part ${chunk_num})"
+                (( chunk_num++ )) || true
+            fi
+
+            if (( ${#line} > limit )); then
+                local offset=0
+                while (( offset < ${#line} )); do
+                    local slice="${line:offset:limit}"
+                    _send_chunk "$slice" "message sent (part ${chunk_num})"
+                    (( chunk_num++ )) || true
+                    (( offset += limit )) || true
+                done
+                chunk=""
+            else
+                chunk="$line"
+            fi
+        else
+            chunk="$potential"
+        fi
+    done <<< "$text"
+
+    if [[ -n "$chunk" ]]; then
+        _send_chunk "$chunk" "message sent (part ${chunk_num})"
+    fi
+}
+
+# ── Attach a file (or image — Discord renders images inline) ────────
+send_attachment() {
+    local file="$1" caption="${2:-}" kind="${3:-file}"
+
+    if [[ ! -f "$file" ]]; then
+        die "file not found: $file"
+    fi
+
+    # payload_json carries content + webhook meta alongside the upload
+    local payload="{"
+    if [[ -n "$caption" ]]; then
+        payload+="\"content\":\"$(json_escape "$caption")\""
+    else
+        payload+="\"content\":\"\""
+    fi
+    payload+="$(_meta_json)}"
+
+    local -a curl_args=(
+        --request POST
+        --max-time "$TIMEOUT"
+        -F "payload_json=${payload}"
+        -F "files[0]=@${file}"
+    )
+
+    if [[ "$DRY_RUN" == true ]]; then
+        info "[dry-run] curl POST ${DISCORD_WEBHOOK_URL} (${kind}: ${file})"
+        info "[dry-run] payload_json: ${payload}"
+        return 0
+    fi
+
+    local body
+    body=$(retry "sendAttachment" "${curl_args[@]}" "${DISCORD_WEBHOOK_URL}?wait=true")
+    handle_response "$body" "${kind} sent: ${file}"
+}
+
+handle_response() {
+    local body="$1" success_msg="$2"
+
+    # ?wait=true returns the message object (has "id"); errors carry "message"/"code"
+    if [[ "$body" == *'"id"'* || -z "$body" ]]; then
+        info "$success_msg"
+    else
+        local err_desc="unknown error"
+        if [[ "$body" == *'"message"'* ]]; then
+            err_desc="${body#*\"message\":\"}"
+            err_desc="${err_desc%%\"*}"
+        fi
+        die "Discord API error: ${err_desc} (response: ${body})"
+    fi
+}
+
+# ── Parse arguments ─────────────────────────────────────────────────
+parse_args() {
+    local -a positional=()
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h|--help)         usage ;;
+            -V|--version)      echo "${SCRIPT_NAME} v${VERSION}"; exit 0 ;;
+            -w|--webhook)      shift; DISCORD_WEBHOOK_URL="$1" ;;
+            -u|--username)     shift; USERNAME="$1" ;;
+            --avatar)          shift; AVATAR_URL="$1" ;;
+            --tts)             TTS=true ;;
+            --code)
+                WRAP_CODE=true
+                # optional language arg (only consume if it isn't a flag)
+                if [[ "${2:-}" != "" && "${2:-}" != -* ]]; then
+                    CODE_LANG="$2"; shift
+                fi
+                ;;
+            --title)           shift; EMBED_TITLE="$1" ;;
+            --color)           shift; EMBED_COLOR="$1" ;;
+            --head)            shift; HEAD_LINES="$1" ;;
+            --tail)            shift; TAIL_LINES="$1" ;;
+            -f|--file)         shift; SEND_FILE="$1" ;;
+            -i|--image)        shift; SEND_IMAGE="$1" ;;
+            --caption)         shift; CAPTION="$1" ;;
+            -r|--retries)      shift; RETRIES="$1" ;;
+            --retry-delay)     shift; RETRY_DELAY="$1" ;;
+            --timeout)         shift; TIMEOUT="$1" ;;
+            --dry-run)         DRY_RUN=true ;;
+            -v|--verbose)      VERBOSE=true ;;
+            --)                shift; positional+=("$@"); break ;;
+            -*)                die "unknown option: $1 (use --help for usage)" ;;
+            *)                 positional+=("$1") ;;
+        esac
+        shift
+    done
+
+    if (( ${#positional[@]} > 0 )); then
+        MESSAGE="${positional[*]}"
+    fi
+}
+
+# ── Read stdin if available ─────────────────────────────────────────
+read_stdin() {
+    if [[ -p /dev/stdin ]] || { [[ ! -t 0 ]] && [[ -f /dev/stdin || -s /dev/stdin ]]; }; then
+        local stdin_data
+        stdin_data=$(timeout 5 cat 2>/dev/null) || true
+        if [[ -n "$stdin_data" ]]; then
+            if [[ -n "$MESSAGE" ]]; then
+                MESSAGE="${MESSAGE}"$'\n'"${stdin_data}"
+            else
+                MESSAGE="$stdin_data"
+            fi
+        fi
+    fi
+}
+
+# ── Trim message to first/last N lines ──────────────────────────────
+trim_lines() {
+    if (( HEAD_LINES == 0 && TAIL_LINES == 0 )); then
+        return
+    fi
+    [[ -z "$MESSAGE" ]] && return
+
+    local total_lines
+    total_lines=$(printf '%s\n' "$MESSAGE" | wc -l)
+
+    if (( HEAD_LINES > 0 && TAIL_LINES > 0 )); then
+        local head_part tail_part
+        head_part=$(printf '%s\n' "$MESSAGE" | head -n "$HEAD_LINES")
+        tail_part=$(printf '%s\n' "$MESSAGE" | tail -n "$TAIL_LINES")
+        local skipped=$(( total_lines - HEAD_LINES - TAIL_LINES ))
+        if (( skipped > 0 )); then
+            MESSAGE="${head_part}"$'\n'"... (${skipped} lines omitted) ..."$'\n'"${tail_part}"
+        fi
+    elif (( HEAD_LINES > 0 )); then
+        local head_part
+        head_part=$(printf '%s\n' "$MESSAGE" | head -n "$HEAD_LINES")
+        local skipped=$(( total_lines - HEAD_LINES ))
+        if (( skipped > 0 )); then
+            MESSAGE="${head_part}"$'\n'"... (${skipped} more lines)"
+        else
+            MESSAGE="$head_part"
+        fi
+    elif (( TAIL_LINES > 0 )); then
+        local tail_part
+        tail_part=$(printf '%s\n' "$MESSAGE" | tail -n "$TAIL_LINES")
+        local skipped=$(( total_lines - TAIL_LINES ))
+        if (( skipped > 0 )); then
+            MESSAGE="(${skipped} lines above) ..."$'\n'"${tail_part}"
+        else
+            MESSAGE="$tail_part"
+        fi
+    fi
+}
+
+# ── Main ────────────────────────────────────────────────────────────
+main() {
+    CODE_LANG="${CODE_LANG:-}"
+    parse_args "$@"
+    load_config
+    validate
+
+    read_stdin
+    trim_lines
+
+    if [[ -n "$SEND_IMAGE" ]]; then
+        send_attachment "$SEND_IMAGE" "${CAPTION:-$MESSAGE}" "image"
+    elif [[ -n "$SEND_FILE" ]]; then
+        send_attachment "$SEND_FILE" "${CAPTION:-$MESSAGE}" "file"
+    else
+        send_message "$MESSAGE"
+    fi
+}
+
+main "$@"
